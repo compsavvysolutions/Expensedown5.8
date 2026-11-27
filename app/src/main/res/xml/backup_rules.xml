@@ -1,0 +1,4 @@
+<full-backup-content>
+    <include domain="sharedpref" path="expenses.xml" requireFlags="clientSideEncryption"/>
+    <include domain="file" path="profile.jpg" requireFlags="clientSideEncryption"/>
+</full-backup-content>
