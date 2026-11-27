@@ -1,0 +1,147 @@
+name: Build Android APK
+'on':
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check preinstalled Android SDK
+        shell: bash
+        run: |
+          echo "Android SDK: $ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms"
+          ls "$ANDROID_HOME/build-tools"
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.13'
+      - name: Locate and validate complete Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/diagnostics"
+          {
+            pwd
+            git ls-files
+            java -version
+            gradle --version
+            python3 - <<'PYPROJECT'
+          import os
+          from pathlib import Path
+          root = Path(os.environ['GITHUB_WORKSPACE'])
+          candidates = [p.parent for p in root.rglob('settings.gradle') if '.git' not in p.parts and (p.parent/'app/build.gradle').is_file() and (p.parent/'build.gradle').is_file()]
+          if root in candidates:
+              project = root
+          elif len(candidates) == 1:
+              project = candidates[0]
+          else:
+              raise SystemExit(f'Expected one complete Android project; found {len(candidates)}. Upload extracted files, including app/ and tests/, not just the ZIP or workflow.')
+          required = ['app/src/main/AndroidManifest.xml','app/src/main/java/in/compsavvy/expense/MainActivity.java','app/src/main/java/in/compsavvy/expense/HistoryParser.java','app/src/main/java/in/compsavvy/expense/VoiceParser.java','tests/ParserCheck.java','tests/VoiceCheck.java','tests/HistoryFixtureCheck.java']
+          missing = [f for f in required if not (project/f).is_file()]
+          if missing:
+              raise SystemExit('Missing source files: '+', '.join(missing))
+          with open(os.environ['GITHUB_ENV'],'a') as f:
+              f.write(f'PROJECT_DIR={project}\n')
+          print(f'Project located: {project}')
+          PYPROJECT
+          } 2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/preflight.log"
+      - name: Test payment history parser
+        run: |
+          cd "$PROJECT_DIR"
+          mkdir -p parser-test
+          javac -encoding UTF-8 -d parser-test app/src/main/java/in/compsavvy/expense/HistoryParser.java app/src/main/java/in/compsavvy/expense/VoiceParser.java tests/ParserCheck.java tests/VoiceCheck.java tests/HistoryFixtureCheck.java
+          java -cp parser-test in.compsavvy.expense.ParserCheck
+          java -cp parser-test in.compsavvy.expense.VoiceCheck
+          java -cp parser-test in.compsavvy.expense.HistoryFixtureCheck
+      - name: Compile Android APK
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          mkdir -p "$GITHUB_WORKSPACE/diagnostics"
+          gradle --no-daemon --stacktrace --console=plain :app:assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/compile.log"
+      - name: Android unit tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          gradle --no-daemon --stacktrace --console=plain :app:testDebugUnitTest 2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/unit-tests.log"
+      - name: Verify APK signature and package
+        run: |
+          cd "$PROJECT_DIR"
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" > output-badging.txt
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump xmltree "$APK" AndroidManifest.xml > output-manifest.txt
+          if grep -E "BIND_NOTIFICATION_LISTENER_SERVICE|NotificationListenerService|READ_SMS|RECEIVE_SMS|BIND_ACCESSIBILITY_SERVICE|AccessibilityService" output-manifest.txt; then echo "Unexpected sensitive capability in merged APK manifest"; exit 1; fi
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          mv output-manifest.txt "$GITHUB_WORKSPACE/output/"
+          mv output-badging.txt "$GITHUB_WORKSPACE/output/"
+          cp "$APK" "$GITHUB_WORKSPACE/output/Expensedown-5.8.apk"
+          (cd "$GITHUB_WORKSPACE/output" && sha256sum Expensedown-5.8.apk > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Expensedown-TEST-APK
+          path: output/
+          if-no-files-found: error
+      - name: Android lint validation
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          set +e
+          gradle --no-daemon --stacktrace --console=plain :app:lintDebug 2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/lint.log"
+          result=${PIPESTATUS[0]}
+          for report in app/build/reports/lint-results-debug.txt app/build/reports/lint-results-debug.xml app/build/reports/lint-results-debug.html; do
+            if [[ -f "$report" ]]; then cp "$report" "$GITHUB_WORKSPACE/diagnostics/"; fi
+          done
+          if [[ "$result" != 0 ]]; then
+            echo '## Android lint failed — TEST APK only' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Download build-diagnostics and inspect lint-results-debug.txt or lint.log. Do not use the test APK for production.' >> "$GITHUB_STEP_SUMMARY"
+            if [[ -f app/build/reports/lint-results-debug.txt ]]; then
+              echo '```text' >> "$GITHUB_STEP_SUMMARY"
+              head -c 30000 app/build/reports/lint-results-debug.txt >> "$GITHUB_STEP_SUMMARY"
+              printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          exit "$result"
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Android runtime tests
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          script: cd "$PROJECT_DIR" && gradle --no-daemon :app:connectedDebugAndroidTest
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Expensedown-APK
+          path: output/
+          if-no-files-found: error
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-diagnostics
+          path: |
+            diagnostics/
+            build/reports/
+            **/app/build/reports/
+            **/app/build/outputs/androidTest-results/
+          if-no-files-found: ignore
